@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tt2468 <tt2468@irltoolkit.com>
+Date: Sat, 13 May 2023 15:34:08 -0700
+Subject: [PATCH 06/13] Add socket option to enable/disable SRTLA patches
+
+It's been found that these patches cause dropped packets with modern
+SRT versions. Since they're only necessary for bonding, allow them to
+be enabled only for bonding scenarios
+
+(cherry picked from commit ff05bb29aebc1c14f209fef2d94f3f0b5ad5032e)
+
+diff --git a/srtcore/core.cpp b/srtcore/core.cpp
+index fa2c4c00..2ea95468 100644
+--- a/srtcore/core.cpp
++++ b/srtcore/core.cpp
+@@ -212,6 +212,8 @@ struct SrtOptionAction
+         flags[SRTO_CRYPTOMODE]         = SRTO_R_PRE;
+ #endif
+ 
++        flags[SRTO_SRTLAPATCHES]       = SRTO_R_PRE;
++
+         // For "private" options (not derived from the listener
+         // socket by an accepted socket) provide below private_default
+         // to which these options will be reset after blindly
+@@ -990,6 +992,11 @@ void srt::CUDT::getOpt(SRT_SOCKOPT optName, void *optval, int &optlen)
+         break;
+ #endif
+ 
++    case SRTO_SRTLAPATCHES:
++        optlen          = sizeof(bool);
++        *(bool *)optval = m_config.srtlaPatches;
++        break;
++
+     default:
+         throw CUDTException(MJ_NOTSUP, MN_NONE, 0);
+     }
+@@ -11074,8 +11081,10 @@ int srt::CUDT::processData(CUnit* in_unit)
+     // If the peer doesn't understand REXMIT flag, send rexmit request
+     // always immediately.
+     int initial_loss_ttl = 0;
+-    if (m_bPeerRexmitFlag)
++    if (m_config.srtlaPatches && m_bPeerRexmitFlag)
+         initial_loss_ttl = m_config.iMaxReorderTolerance;
++    else if (!m_config.srtlaPatches && m_bPeerRexmitFlag)
++        initial_loss_ttl = m_iReorderTolerance;
+ 
+     // Track packet loss in statistics early, because a packet filter (e.g. FEC) might recover it later on,
+     // supply the missing packet(s), and the loss will no longer be visible for the code that follows.
+@@ -11365,7 +11374,7 @@ int srt::CUDT::processData(CUnit* in_unit)
+     if (m_bPeerRexmitFlag && was_sent_in_order)
+     {
+         ++m_iConsecOrderedDelivery;
+-        if (0 && m_iConsecOrderedDelivery >= 50)
++        if (!m_config.srtlaPatches && m_iConsecOrderedDelivery >= 50)
+         {
+             m_iConsecOrderedDelivery = 0;
+             if (m_iReorderTolerance > 0)
+@@ -11528,7 +11537,7 @@ void srt::CUDT::unlose(const CPacket &packet)
+             HLOGC(qrlog.Debug, log << "... arrived at TTL " << had_ttl << " case " << m_iConsecEarlyDelivery);
+ 
+             // After 10 consecutive
+-            if (0 && m_iConsecEarlyDelivery >= 10)
++            if (!m_config.srtlaPatches && m_iConsecEarlyDelivery >= 10)
+             {
+                 m_iConsecEarlyDelivery = 0;
+                 if (m_iReorderTolerance > 0)
+@@ -12112,7 +12121,8 @@ int srt::CUDT::checkNAKTimer(const steady_clock::time_point& currtime)
+         if (currtime <= m_tsNextNAKTime.load())
+             return BECAUSE_NO_REASON; // wait for next NAK time
+ 
+-        // sendCtrl(UMSG_LOSSREPORT);
++        if (!m_config.srtlaPatches)
++            sendCtrl(UMSG_LOSSREPORT);
+         debug_decision = BECAUSE_NAKREPORT;
+     }
+ 
+diff --git a/srtcore/socketconfig.cpp b/srtcore/socketconfig.cpp
+index e3ad5cde..b1e1c585 100644
+--- a/srtcore/socketconfig.cpp
++++ b/srtcore/socketconfig.cpp
+@@ -889,6 +889,15 @@ struct CSrtConfigSetter<SRTO_RETRANSMITALGO>
+     }
+ };
+ 
++template<>
++struct CSrtConfigSetter<SRTO_SRTLAPATCHES>
++{
++    static void set(CSrtConfig& co, const void* optval, int optlen)
++    {
++        co.srtlaPatches = cast_optval<bool>(optval, optlen);
++    }
++};
++
+ #ifdef ENABLE_AEAD_API_PREVIEW
+ template<>
+ struct CSrtConfigSetter<SRTO_CRYPTOMODE>
+@@ -985,6 +994,7 @@ int dispatchSet(SRT_SOCKOPT optName, CSrtConfig& co, const void* optval, int opt
+ #ifdef ENABLE_MAXREXMITBW
+         DISPATCH(SRTO_MAXREXMITBW);
+ #endif
++        DISPATCH(SRTO_SRTLAPATCHES)
+ 
+ #undef DISPATCH
+     default:
+diff --git a/srtcore/socketconfig.h b/srtcore/socketconfig.h
+index f44e3c24..8fa22aa8 100644
+--- a/srtcore/socketconfig.h
++++ b/srtcore/socketconfig.h
+@@ -273,6 +273,8 @@ struct CSrtConfig: CSrtMuxerConfig
+     unsigned int uKmRefreshRatePkt;
+     unsigned int uKmPreAnnouncePkt;
+ 
++    bool srtlaPatches;
++
+     uint32_t uSrtVersion;
+     uint32_t uMinimumPeerSrtVersion;
+ 
+@@ -323,6 +325,7 @@ struct CSrtConfig: CSrtMuxerConfig
+         , iMaxReorderTolerance(0) // Sensible optimal value is 10, 0 preserves old behavior
+         , uKmRefreshRatePkt(0)
+         , uKmPreAnnouncePkt(0)
++        , srtlaPatches(false)
+         , uSrtVersion(SRT_DEF_VERSION)
+         , uMinimumPeerSrtVersion(SRT_VERSION_MAJ1)
+ 
+diff --git a/srtcore/srt.h b/srtcore/srt.h
+index ec860197..4630c80b 100644
+--- a/srtcore/srt.h
++++ b/srtcore/srt.h
+@@ -240,6 +240,8 @@ typedef enum SRT_SOCKOPT {
+    SRTO_MAXREXMITBW = 63,    // Maximum bandwidth limit for retransmision (Bytes/s)
+ #endif
+ 
++   SRTO_SRTLAPATCHES = 120, // Enable SRTLA patches
++
+    SRTO_E_SIZE // Always last element, not a valid option.
+ } SRT_SOCKOPT;
+ 

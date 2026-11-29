@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Erik Moqvist <erik.moqvist@gmail.com>
+Date: Mon, 10 Jun 2024 23:15:33 +0200
+Subject: [PATCH 04/13] SRTLA server.
+
+Based on https://github.com/BELABOX/srt.
+
+(cherry picked from commit c899ca721b259d0c419100cf68b8eed66ac94b82)
+
+diff --git a/srtcore/core.cpp b/srtcore/core.cpp
+index 40d99b57..d8e3d29f 100644
+--- a/srtcore/core.cpp
++++ b/srtcore/core.cpp
+@@ -11365,7 +11365,7 @@ int srt::CUDT::processData(CUnit* in_unit)
+     if (m_bPeerRexmitFlag && was_sent_in_order)
+     {
+         ++m_iConsecOrderedDelivery;
+-        if (m_iConsecOrderedDelivery >= 50)
++        if (0 && m_iConsecOrderedDelivery >= 50)
+         {
+             m_iConsecOrderedDelivery = 0;
+             if (m_iReorderTolerance > 0)
+@@ -11528,7 +11528,7 @@ void srt::CUDT::unlose(const CPacket &packet)
+             HLOGC(qrlog.Debug, log << "... arrived at TTL " << had_ttl << " case " << m_iConsecEarlyDelivery);
+ 
+             // After 10 consecutive
+-            if (m_iConsecEarlyDelivery >= 10)
++            if (0 && m_iConsecEarlyDelivery >= 10)
+             {
+                 m_iConsecEarlyDelivery = 0;
+                 if (m_iReorderTolerance > 0)

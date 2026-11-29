@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Swae build <build@swae.invalid>
+Date: Wed, 4 Nov 2026 00:00:00 +0000
+Subject: [PATCH 11/13] [core] GC: retry the closing pass after 1 ms, not 200
+ ms (Swae)
+
+srt_cleanup() by the last user of the library waits for the GC thread to
+see every socket gone. Since 1.5.7 that loop retries every 200 ms, and a
+socket closed just before srt_cleanup() is still on the receive queue's
+list at the first pass, so the call takes over 200 ms: in the simulator
+(Swae's scripts/libsrt-cleanup-test.sh, the median of 5, two runs) 216
+and 227 ms, with this patch 33 and 34 ms, and on 1.5.3, whose exit loop
+slept 1 ms, 26 and 35 ms. Swae's SRT stream calls srt_cleanup() when it
+is released, on its control queue: libsrt's last user when no new SRT
+stream takes its place (a switch away from SRT, the end of a relayed
+broadcast). Retry after 1 ms, as 1.5.3 did. #3401 (the 1 s grace, patch
+0009) is the other half of the same wait and stays.
+
+Not upstream: as of master e50676fe (2026-11-03) the wait is still 200 ms.
+
+diff --git a/srtcore/api.cpp b/srtcore/api.cpp
+index fbfcaa0f..23712880 100644
+--- a/srtcore/api.cpp
++++ b/srtcore/api.cpp
+@@ -3638,7 +3638,11 @@ void* srt::CUDTUnited::garbageCollect(void* p)
+                         << self->m_Sockets.size() << " running and "
+                         << self->m_ClosedSockets.size() << " closed sockets");
+             }
+-            self->m_GCStopCond.wait_for(gclock, milliseconds_from(200));
++            // Swae: retry after 1 ms, as 1.5.3's exit loop did. A socket closed just before
++            // srt_cleanup() is usually still on the receive queue's list at the first pass, and
++            // the queue's thread takes it off within a few milliseconds; waiting 200 ms here made
++            // every srt_cleanup() of the last user wait about 200 ms (iOS app, end of a stream).
++            self->m_GCStopCond.wait_for(gclock, milliseconds_from(1));
+             continue;
+         }
+ 

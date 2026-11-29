@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Erik Moqvist <erik.moqvist@gmail.com>
+Date: Sun, 26 Nov 2023 04:37:57 +0100
+Subject: [PATCH 01/13] Send callback.
+
+(cherry picked from commit 4680e303cba129c28ee4dcb803f0556a8f9e31f5)
+
+diff --git a/srtcore/api.cpp b/srtcore/api.cpp
+index c01eaa28..96087ccb 100644
+--- a/srtcore/api.cpp
++++ b/srtcore/api.cpp
+@@ -1052,6 +1052,27 @@ int srt::CUDTUnited::installConnectHook(const SRTSOCKET u, srt_connect_callback_
+     return 0;
+ }
+ 
++int srt::CUDT::installSendHook(SRTSOCKET lsn, srt_send_callback_fn* hook, void* opaq)
++{
++    return uglobal().installSendHook(lsn, hook, opaq);
++}
++
++int srt::CUDTUnited::installSendHook(const SRTSOCKET lsn, srt_send_callback_fn* hook, void* opaq)
++{
++    try
++    {
++        CUDTSocket* s = locateSocket(lsn, ERH_THROW);
++        s->core().installSendHook(hook, opaq);
++    }
++    catch (CUDTException& e)
++    {
++        SetThreadLocalError(e);
++        return SRT_ERROR;
++    }
++
++    return 0;
++}
++
+ SRT_SOCKSTATUS srt::CUDTUnited::getStatus(const SRTSOCKET u)
+ {
+     // protects the m_Sockets structure
+@@ -3443,14 +3464,14 @@ void srt::CUDTUnited::updateMux(CUDTSocket* s, const sockaddr_any& reqaddr, cons
+             // This here is used to pass family only, in this case
+             // just automatically bind to the "0" address to autoselect
+             // everything.
+-            m.m_pChannel->open(reqaddr.family());
++            m.m_pChannel->open(reqaddr.family(), s->core().m_cbSendHook);
+         }
+         else
+         {
+             // If at least the IP address is specified, then bind to that
+             // address, but still possibly autoselect the outgoing port, if the
+             // port was specified as 0.
+-            m.m_pChannel->open(reqaddr);
++            m.m_pChannel->open(reqaddr, s->core().m_cbSendHook);
+         }
+ 
+         // AFTER OPENING, check the matter of IPV6_V6ONLY option,
+diff --git a/srtcore/api.h b/srtcore/api.h
+index 96302f11..1fb9b34d 100644
+--- a/srtcore/api.h
++++ b/srtcore/api.h
+@@ -296,6 +296,7 @@ public:
+ 
+     int installAcceptHook(const SRTSOCKET lsn, srt_listen_callback_fn* hook, void* opaq);
+     int installConnectHook(const SRTSOCKET lsn, srt_connect_callback_fn* hook, void* opaq);
++    int installSendHook(const SRTSOCKET lsn, srt_send_callback_fn* hook, void* opaq);
+ 
+     /// Check the status of the UDT socket.
+     /// @param [in] u the UDT socket ID.
+diff --git a/srtcore/channel.cpp b/srtcore/channel.cpp
+index 9c8babed..1946eb06 100644
+--- a/srtcore/channel.cpp
++++ b/srtcore/channel.cpp
+@@ -159,8 +159,9 @@ srt::CChannel::CChannel()
+ 
+ srt::CChannel::~CChannel() {}
+ 
+-void srt::CChannel::createSocket(int family)
++void srt::CChannel::createSocket(int family, CallbackHolder<srt_send_callback_fn> sendHook)
+ {
++    m_cbSendHook = sendHook;
+ #if ENABLE_SOCK_CLOEXEC
+     bool cloexec_flag = false;
+     // construct an socket
+@@ -215,9 +216,9 @@ void srt::CChannel::createSocket(int family)
+     }
+ }
+ 
+-void srt::CChannel::open(const sockaddr_any& addr)
++void srt::CChannel::open(const sockaddr_any& addr, CallbackHolder<srt_send_callback_fn> sendHook)
+ {
+-    createSocket(addr.family());
++    createSocket(addr.family(), sendHook);
+     socklen_t namelen = addr.size();
+ 
+     if (::bind(m_iSocket, &addr.sa, namelen) == -1)
+@@ -232,9 +233,9 @@ void srt::CChannel::open(const sockaddr_any& addr)
+     setUDPSockOpt();
+ }
+ 
+-void srt::CChannel::open(int family)
++void srt::CChannel::open(int family, CallbackHolder<srt_send_callback_fn> sendHook)
+ {
+-    createSocket(family);
++    createSocket(family, sendHook);
+ 
+     // sendto or WSASendTo will also automatically bind the socket
+     addrinfo  hints;
+@@ -831,7 +832,18 @@ int srt::CChannel::sendto(const sockaddr_any& addr, CPacket& packet, const socka
+     }
+     mh.msg_flags      = 0;
+ 
+-    const int res = (int)::sendmsg(m_iSocket, &mh, 0);
++
++    // Just to make the UDP listener in swift get a connection.
++    if (packet.getType() == UMSG_HANDSHAKE) {
++        ::sendto(m_iSocket, "", 1, 0, (sockaddr*)&addr, addr.size());
++    }
++    const int res = m_cbSendHook.fn(m_cbSendHook.opaque,
++                                    m_iSocket,
++                                    mh.msg_iov[0].iov_base,
++                                    mh.msg_iov[0].iov_len,
++                                    mh.msg_iov[1].iov_base,
++                                    mh.msg_iov[1].iov_len);
++    //printf("res: %d\n", res);
+ #else
+     class WSAEventRef
+     {
+diff --git a/srtcore/channel.h b/srtcore/channel.h
+index e1231000..42465671 100644
+--- a/srtcore/channel.h
++++ b/srtcore/channel.h
+@@ -63,8 +63,7 @@ namespace srt
+ 
+ class CChannel
+ {
+-    void createSocket(int family);
+-
++    void createSocket(int family, CallbackHolder<srt_send_callback_fn> sendHook);
+ public:
+     // XXX There's currently no way to access the socket ID set for
+     // whatever the channel is currently working for. Required to find
+@@ -78,9 +77,9 @@ public:
+     /// Open a UDP channel.
+     /// @param [in] addr The local address that UDP will use.
+ 
+-    void open(const sockaddr_any& addr);
++    void open(const sockaddr_any& addr, CallbackHolder<srt_send_callback_fn> sendHook);
+ 
+-    void open(int family);
++    void open(int family, CallbackHolder<srt_send_callback_fn> sendHook);
+ 
+     /// Open a UDP channel based on an existing UDP socket.
+     /// @param [in] udpsock UDP socket descriptor.
+@@ -169,6 +168,7 @@ private:
+ 
+ private:
+     UDPSOCKET m_iSocket; // socket descriptor
++    CallbackHolder<srt_send_callback_fn> m_cbSendHook;
+ 
+     // Mutable because when querying original settings
+     // this comprises the cache for extracted values,
+diff --git a/srtcore/core.h b/srtcore/core.h
+index fb9f733b..79283b5c 100644
+--- a/srtcore/core.h
++++ b/srtcore/core.h
+@@ -1166,10 +1166,13 @@ private: // Receiving related data
+ 
+     CallbackHolder<srt_listen_callback_fn> m_cbAcceptHook;
+     CallbackHolder<srt_connect_callback_fn> m_cbConnectHook;
++    CallbackHolder<srt_send_callback_fn> m_cbSendHook;
++
+     // FORWARDER
+ public:
+     static int installAcceptHook(SRTSOCKET lsn, srt_listen_callback_fn* hook, void* opaq);
+     static int installConnectHook(SRTSOCKET lsn, srt_connect_callback_fn* hook, void* opaq);
++    static int installSendHook(SRTSOCKET lsn, srt_send_callback_fn* hook, void* opaq);
+     static enum HandshakeSide compareCookies(int32_t req, int32_t res);
+     static enum HandshakeSide backwardCompatibleCookieContest(int32_t req, int32_t res);
+ private:
+@@ -1189,6 +1192,11 @@ private:
+         m_cbConnectHook.set(opaq, hook);
+     }
+ 
++    void installSendHook(srt_send_callback_fn* hook, void* opaq)
++    {
++        m_cbSendHook.set(opaq, hook);
++    }
++
+ 
+ private: // synchronization: mutexes and conditions
+     sync::Mutex m_ConnectionLock;                // used to synchronize connection operation
+diff --git a/srtcore/srt.h b/srtcore/srt.h
+index 43c65937..ec860197 100644
+--- a/srtcore/srt.h
++++ b/srtcore/srt.h
+@@ -777,6 +777,8 @@ SRT_API       int srt_connect_bind (SRTSOCKET u, const struct sockaddr* source,
+                                     const struct sockaddr* target, int len);
+ SRT_API       int srt_rendezvous   (SRTSOCKET u, const struct sockaddr* local_name, int local_namelen,
+                                     const struct sockaddr* remote_name, int remote_namelen);
++typedef int srt_send_callback_fn(void* opaq, int socket, void *buf_1, int size_1, void *buf_2, int size_2);
++SRT_API       int srt_send_callback(SRTSOCKET u, srt_send_callback_fn* hook_fn, void* hook_opaque);
+ 
+ SRT_API       int srt_close        (SRTSOCKET u);
+ SRT_API       int srt_getpeername  (SRTSOCKET u, struct sockaddr* name, int* namelen);
+diff --git a/srtcore/srt_c_api.cpp b/srtcore/srt_c_api.cpp
+index cf82467c..a150d40f 100644
+--- a/srtcore/srt_c_api.cpp
++++ b/srtcore/srt_c_api.cpp
+@@ -401,6 +401,14 @@ int srt_connect_callback(SRTSOCKET lsn, srt_connect_callback_fn* hook, void* opa
+     return CUDT::installConnectHook(lsn, hook, opaq);
+ }
+ 
++int srt_send_callback(SRTSOCKET lsn, srt_send_callback_fn* hook, void* opaq)
++{
++    if (!hook)
++        return CUDT::APIError(MJ_NOTSUP, MN_INVAL);
++
++    return CUDT::installSendHook(lsn, hook, opaq);
++}
++
+ uint32_t srt_getversion()
+ {
+     return SrtVersion(SRT_VERSION_MAJOR, SRT_VERSION_MINOR, SRT_VERSION_PATCH);

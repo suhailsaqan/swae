@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Erik Moqvist <erik.moqvist@gmail.com>
+Date: Fri, 7 Jun 2024 17:07:51 +0200
+Subject: [PATCH 02/13] Prep for server.
+
+(cherry picked from commit e922f850bb8e3abc468c074900e76a68aec28182)
+
+diff --git a/srtcore/channel.cpp b/srtcore/channel.cpp
+index 1946eb06..10731da0 100644
+--- a/srtcore/channel.cpp
++++ b/srtcore/channel.cpp
+@@ -832,17 +832,21 @@ int srt::CChannel::sendto(const sockaddr_any& addr, CPacket& packet, const socka
+     }
+     mh.msg_flags      = 0;
+ 
+-
+-    // Just to make the UDP listener in swift get a connection.
+-    if (packet.getType() == UMSG_HANDSHAKE) {
+-        ::sendto(m_iSocket, "", 1, 0, (sockaddr*)&addr, addr.size());
++    int res = 0;
++    if (m_cbSendHook.fn != NULL) {
++        // Just to make the UDP listener in swift get a connection.
++        if (packet.getType() == UMSG_HANDSHAKE) {
++            ::sendto(m_iSocket, "", 1, 0, (sockaddr*)&addr, addr.size());
++        }
++        res = m_cbSendHook.fn(m_cbSendHook.opaque,
++                              m_iSocket,
++                              mh.msg_iov[0].iov_base,
++                              mh.msg_iov[0].iov_len,
++                              mh.msg_iov[1].iov_base,
++                              mh.msg_iov[1].iov_len);
++    } else {
++        res = (int)::sendmsg(m_iSocket, &mh, 0);
+     }
+-    const int res = m_cbSendHook.fn(m_cbSendHook.opaque,
+-                                    m_iSocket,
+-                                    mh.msg_iov[0].iov_base,
+-                                    mh.msg_iov[0].iov_len,
+-                                    mh.msg_iov[1].iov_base,
+-                                    mh.msg_iov[1].iov_len);
+     //printf("res: %d\n", res);
+ #else
+     class WSAEventRef

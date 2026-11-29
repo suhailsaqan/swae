@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sektor van Skijlen <ethouris@gmail.com>
+Date: Mon, 7 Sep 2026 08:49:28 +0200
+Subject: [PATCH 07/13] [core] Fixed potential div/0 problem in
+ CSndRateEstimator (#3366)
+
+Co-authored-by: Mikolaj Malecki <mmalecki@haivision.com>
+(cherry picked from commit 922a890fc991e8b9bee2069bdf69b37e0f42bafb)
+
+diff --git a/srtcore/buffer_tools.cpp b/srtcore/buffer_tools.cpp
+index e809b952..eb60b4c0 100644
+--- a/srtcore/buffer_tools.cpp
++++ b/srtcore/buffer_tools.cpp
+@@ -126,9 +126,13 @@ void CRateEstimator::updateInputRate(const time_point& time, int pkts, int bytes
+         m_tsInRateStartTime = time;
+         return;
+     }
+-    else if (time < m_tsInRateStartTime)
++    else if (time <= m_tsInRateStartTime)
+     {
+         // Old packets are being submitted for estimation, e.g. during the backup link activation.
++
++        // Catching the case when they are equal, even if this is nearly impossible to happen,
++        // if it anyhow does, this may result in division by zero when using period_us. Also,
++        // doing any updates in such a situation makes no sense anyway.
+         return;
+     }
+ 

@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sektor van Skijlen <ethouris@gmail.com>
+Date: Tue, 29 Sep 2026 10:43:38 +0200
+Subject: [PATCH 12/13] [core] Fixed bug: FEC: desynch on cell_base when reinit
+ after large drop (#3385)
+
+Co-authored-by: Mikolaj Malecki <mmalecki@haivision.com>
+(cherry picked from commit 74d708378f2c09c389eb382cf21d1d30045b6eb4)
+
+diff --git a/srtcore/fec.cpp b/srtcore/fec.cpp
+index 498c5218..90779a16 100644
+--- a/srtcore/fec.cpp
++++ b/srtcore/fec.cpp
+@@ -1008,6 +1008,13 @@ void FECFilterBuiltin::CheckLargeDrop(int32_t seqno)
+             rcv.rowq.resize(1);
+             HLOGP(pflog.Debug, "FEC: RE-INIT: receiver first row");
+             ConfigureGroup(rcv.rowq[0], newbase, 1, sizeRow());
++
++            // Keep the received-cell bit vector base in sync with the new row base,
++            // exactly as the multi-row branch below does. Otherwise the next packet
++            // makes MarkCellReceived() compute its cell offset from the stale base
++            // and resize rcv.cells to an attacker-chosen size (CWE-770),
++            // which a remote peer can use to exhaust the receiver's memory.
++            rcv.cell_base = newbase;
+         }
+ 
+         return;

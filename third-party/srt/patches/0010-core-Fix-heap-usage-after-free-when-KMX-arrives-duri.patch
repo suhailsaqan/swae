@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cl-ment <cl-ment@users.noreply.github.com>
+Date: Fri, 9 Oct 2026 15:03:06 +0200
+Subject: [PATCH 10/13] [core] Fix heap usage after free when KMX arrives
+ during srt_close() (#3409)
+
+(cherry picked from commit fa054b585784c8425f63323303ed44af9ca0529b)
+
+diff --git a/srtcore/core.cpp b/srtcore/core.cpp
+index 465950b4..1a07f90d 100644
+--- a/srtcore/core.cpp
++++ b/srtcore/core.cpp
+@@ -2189,6 +2189,15 @@ bool srt::CUDT::processSrtMsg(const CPacket *ctrlpkt)
+         // and the appropriate message must be constructed for sending.
+         // No further processing required
+         {
++            // Protect against concurrent closeInternal(), which destroys
++            // m_pCryptoControl (and the HaiCrypt contexts) under m_ConnectionLock.
++            ScopedLock connectguard(m_ConnectionLock);
++            if (!m_pCryptoControl || m_bClosing)
++            {
++                HLOGC(cnlog.Debug, log << CONID() << "KMREQ received while closing - ignoring");
++                return true;
++            }
++
+             uint32_t srtdata_out[SRTDATA_MAXSIZE];
+             size_t   len_out = 0;
+ 
+@@ -2230,6 +2239,12 @@ bool srt::CUDT::processSrtMsg(const CPacket *ctrlpkt)
+     case SRT_CMD_KMRSP:
+     {
+         // KMRSP doesn't expect any following action
++        ScopedLock connectguard(m_ConnectionLock);
++        if (!m_pCryptoControl || m_bClosing)
++        {
++            HLOGC(cnlog.Debug, log << CONID() << "KMRSP received while closing - ignoring");
++            return true;
++        }
+         m_pCryptoControl->processSrtMsg_KMRSP(srtdata, len, m_uPeerSrtVersion, false);
+         return true; // nothing to do
+     }
+diff --git a/test/test_control_packets.cpp b/test/test_control_packets.cpp
+index 2b8e0c7a..b091cde7 100644
+--- a/test/test_control_packets.cpp
++++ b/test/test_control_packets.cpp
+@@ -30,6 +30,13 @@ namespace srt {
+         bool isPeerHealthy() const { return core->m_bPeerHealth; }
+         sync::steady_clock::duration sendInterval() const { return core->m_tdSendInterval; }
+         void setSendInterval(const sync::steady_clock::duration& d) { core->m_tdSendInterval = d; }
++
++        // Simulate the state left by closeInternal(), which resets
++        // m_pCryptoControl (destroying the HaiCrypt contexts) under
++        // m_ConnectionLock.
++        void releaseCrypto() { core->m_pCryptoControl.reset(); }
++        bool hasCrypto() const { return core->m_pCryptoControl.get() != NULL; }
++        void setClosing(bool v) { core->m_bClosing = v; }
+     };
+ }
+ 
+@@ -249,3 +256,33 @@ TEST_F(ControlPackets, RejectsInvalidPayloadSize)
+ 
+     EXPECT_FALSE(cmock.isBroken());
+ }
++
++// A KMREQ / KMRSP (UMSG_EXT, subtype SRT_CMD_KMREQ/KMRSP) may be delivered to
++// the receive-queue worker at the same moment the owning thread runs
++// srt_close(), which resets m_pCryptoControl and destroys the HaiCrypt
++// contexts. processSrtMsg() must not dereference a freed/null crypto control:
++// it must observe the closing state under m_ConnectionLock and bail out. Without
++// the guard this reproduces the heap-use-after-free / NULL deref in
++// hcryptCtx_GenSecret reported for libsrt 1.5.7.
++TEST_F(ControlPackets, KmReqDuringCloseIsIgnored)
++{
++    // Model the window after closeInternal() has reset m_pCryptoControl.
++    cmock.releaseCrypto();
++    cmock.setClosing(true);
++    ASSERT_FALSE(cmock.hasCrypto());
++
++    CPacket pkt;
++    pkt.allocate(64);
++    memset(pkt.m_pcData, 0, 64);
++    pkt.setLength(16); // aligned, non-empty KM payload
++
++    // KMREQ: the worker path that reaches processSrtMsg_KMREQ -> HaiCrypt.
++    pkt.setExtendedType(SRT_CMD_KMREQ);
++    EXPECT_TRUE(cmock.processCtrl(pkt)) << "KMREQ during close must be swallowed, not crash";
++
++    // KMRSP: the companion path.
++    pkt.setExtendedType(SRT_CMD_KMRSP);
++    EXPECT_TRUE(cmock.processCtrl(pkt)) << "KMRSP during close must be swallowed, not crash";
++
++    EXPECT_FALSE(cmock.isBroken());
++}

@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cl-ment <cl-ment@users.noreply.github.com>
+Date: Tue, 6 Oct 2026 09:01:20 +0200
+Subject: [PATCH 09/13] [core] Fix srt_cleanup() over 1 second (#3401)
+
+(cherry picked from commit 898f68b784806ebfe2faa2a6600c3d5ffd77badd)
+
+diff --git a/srtcore/api.cpp b/srtcore/api.cpp
+index 96087ccb..fbfcaa0f 100644
+--- a/srtcore/api.cpp
++++ b/srtcore/api.cpp
+@@ -2987,10 +2987,11 @@ void srt::CUDTUnited::checkBrokenSockets()
+         }
+ 
+         // timeout 1 second to destroy a socket AND it has been removed from
+-        // RcvUList
++        // RcvUList. During global cleanup (forced_closing) the grace period
++        // is skipped, otherwise srt_cleanup() would block for 1 second.
+         const steady_clock::time_point now        = steady_clock::now();
+         const steady_clock::duration   closed_ago = now - ps->m_tsClosureTimeStamp.load();
+-        if (closed_ago > seconds_from(1))
++        if (forced_closing || closed_ago > seconds_from(1))
+         {
+             CRNode* rnode = u.m_pRNode;
+             if (!rnode || !rnode->m_bOnList)
+diff --git a/test/test_connection_timeout.cpp b/test/test_connection_timeout.cpp
+index 2c44baaa..bd1b4eb2 100644
+--- a/test/test_connection_timeout.cpp
++++ b/test/test_connection_timeout.cpp
+@@ -417,3 +417,22 @@ TEST(TestConnectionAPI, Listen)
+     srt_cleanup();
+ }
+ 
++
++// Issue #3379: srt_cleanup() must not wait for the 1 second grace period
++// that the GC applies to closed sockets.
++TEST(TestConnectionAPI, FastCleanupAfterClose)
++{
++    using namespace std::chrono;
++
++    ASSERT_GE(srt_startup(), 0);
++
++    const SRTSOCKET s = srt_create_socket();
++    ASSERT_NE(s, SRT_INVALID_SOCK);
++    EXPECT_NE(srt_close(s), SRT_ERROR);
++
++    const steady_clock::time_point start = steady_clock::now();
++    EXPECT_NE(srt_cleanup(), SRT_ERROR);
++    const auto elapsed_ms = duration_cast<milliseconds>(steady_clock::now() - start).count();
++
++    EXPECT_LT(elapsed_ms, 500);
++}

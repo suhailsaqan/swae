@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Erik Moqvist <erik.moqvist@gmail.com>
+Date: Wed, 12 Jun 2024 22:16:12 +0200
+Subject: [PATCH 05/13] SRTLA server continued.
+
+(cherry picked from commit 1032a0836c35fbdba6abfd4a1f867d0892382a94)
+
+diff --git a/srtcore/core.cpp b/srtcore/core.cpp
+index d8e3d29f..fa2c4c00 100644
+--- a/srtcore/core.cpp
++++ b/srtcore/core.cpp
+@@ -11075,7 +11075,7 @@ int srt::CUDT::processData(CUnit* in_unit)
+     // always immediately.
+     int initial_loss_ttl = 0;
+     if (m_bPeerRexmitFlag)
+-        initial_loss_ttl = m_iReorderTolerance;
++        initial_loss_ttl = m_config.iMaxReorderTolerance;
+ 
+     // Track packet loss in statistics early, because a packet filter (e.g. FEC) might recover it later on,
+     // supply the missing packet(s), and the loss will no longer be visible for the code that follows.

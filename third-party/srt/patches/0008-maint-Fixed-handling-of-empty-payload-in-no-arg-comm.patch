@@ -1,0 +1,351 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sektor van Skijlen <ethouris@gmail.com>
+Date: Tue, 6 Oct 2026 08:59:19 +0200
+Subject: [PATCH 08/13] [maint] Fixed handling of empty payload in no-arg
+ command handlers (#3406)
+
+* [maint] Fixed handling of empty payload in no-arg command handlers
+
+* Fixed compiler warning
+
+---------
+
+Co-authored-by: Mikolaj Malecki <mmalecki@haivision.com>
+(cherry picked from commit eb0df41400bfc47183bf099958fe02860e3b900f)
+
+diff --git a/srtcore/core.cpp b/srtcore/core.cpp
+index 2ea95468..465950b4 100644
+--- a/srtcore/core.cpp
++++ b/srtcore/core.cpp
+@@ -8726,13 +8726,14 @@ bool srt::CUDT::processCtrlAck(const CPacket &ctrlpkt, const steady_clock::time_
+     // Valid ACK payloads are either LITE (just an ack seqno) or at least SMALL
+     // (RCVLASTACK + RTT + RTTVAR + BUFFERLEFT = 16 B). Anything else would OOB-read.
+     const size_t pktlen = ctrlpkt.getLength();
+-    const bool isLiteAck = pktlen == size_t(SEND_LITE_ACK);
++    const size_t LITEACK_LEN = SEND_LITE_ACK; // type fix + prevent &extern
++    const bool isLiteAck = pktlen == LITEACK_LEN;
+     if (!isLiteAck && pktlen < ACKD_TOTAL_SIZE_SMALL * ACKD_FIELD_SIZE)
+     {
+-        LOGC(inlog.Warn, log << CONID() << "ACK: EPE: wrong payload size=" << pktlen
+-                             << " expected 4 or at least SMALL ("
+-                             << (ACKD_TOTAL_SIZE_SMALL * ACKD_FIELD_SIZE)
+-                             << ") - rejecting");
++        LOGC(inlog.Warn,
++                log << CONID() << "ACK: EPE: wrong payload size=" << pktlen
++                    << " expected " << LITEACK_LEN << " or at least SMALL ("
++                    << (ACKD_TOTAL_SIZE_SMALL * ACKD_FIELD_SIZE) << ") - rejecting");
+         return false;
+     }
+ 
+@@ -9000,45 +9001,54 @@ bool srt::CUDT::processCtrlAck(const CPacket &ctrlpkt, const steady_clock::time_
+ 
+ bool srt::CUDT::processCtrlAckAck(const CPacket& ctrlpkt, const time_point& tsArrival)
+ {
+-    int32_t ack = 0;
++    const int32_t ack_journal = ctrlpkt.getAckSeqNo(); // ACK journal, saved when sending ACK
++    int32_t ack = 0; // Sequence number of the ACK keyed through ack_journal
+ 
+     // Calculate RTT estimate on the receiver side based on ACK/ACKACK pair.
+-    const int rtt = m_ACKWindow.acknowledge(ctrlpkt.getAckSeqNo(), ack, tsArrival);
++    const int rtt = m_ACKWindow.acknowledge(ack_journal, (ack), tsArrival);
+ 
+-    if (rtt == -1)
++    if (rtt <= 0)
+     {
+-        if (ctrlpkt.getAckSeqNo() > (m_iAckSeqNo - static_cast<int>(ACK_WND_SIZE)) && ctrlpkt.getAckSeqNo() <= m_iAckSeqNo)
++        // Logging is the only purpose of any other calculations here.
++        // With logging off all you need to do is to simply return false.
++        // Existing 'return false' inside this block are only early returns.
++#if ENABLE_LOGGING
++        if (rtt == -1)
+         {
+-            string why;
+-            if (frequentLogAllowed(FREQLOGFA_ACKACK_OUTOFORDER, tsArrival, (why)))
++            // diff = m_iAckSeqNo -% ack_journal [m_iAckSeqNo is the latest ever set]
++            const int32_t segment = (ack_journal > m_iAckSeqNo) ? CAckNo::m_iMaxAckSeqNo : 0;
++            const int32_t diff = m_iAckSeqNo + segment - ack_journal;
++            if (diff < 0 || diff >= int32_t(ACK_WND_SIZE))
+             {
+-                LOGC(inlog.Note,
+-                    log << CONID() << "ACKACK out of order, skipping RTT calculation "
+-                    << "(ACK number: " << ctrlpkt.getAckSeqNo() << ", last ACK sent: " << m_iAckSeqNo
+-                    << ", RTT (EWMA): " << m_iSRTT << ")." << why);
+-            }
++                string why;
++                if (frequentLogAllowed(FREQLOGFA_ACKACK_OUTOFORDER, tsArrival, (why)))
++                {
++                    LOGC(inlog.Note,
++                            log << CONID() << "ACKACK out of order, skipping RTT calculation "
++                            << "(ACK number: " << ack_journal << ", last ACK sent: " << m_iAckSeqNo
++                            << ", RTT (EWMA): " << m_iSRTT << ")." << why);
++                }
+ #if SRT_ENABLE_FREQUENT_LOG_TRACE
+-            else
+-            {
+-                LOGC(qrlog.Note, log << "SUPPRESSED: ACKACK out of order LOG: " << why);
+-            }
++                else
++                {
++                    LOGC(qrlog.Note, log << "SUPPRESSED: ACKACK out of order LOG: " << why);
++                }
+ #endif
+ 
++                return false;
++            }
++
++            LOGC(inlog.Error,
++                    log << CONID() << "ACK record not found, can't estimate RTT "
++                    << "(ACK number: " << ack_journal << ", last ACK sent: " << m_iAckSeqNo
++                    << ", RTT (EWMA): " << m_iSRTT << ")");
+             return false;
+         }
+ 
+         LOGC(inlog.Error,
+-             log << CONID() << "ACK record not found, can't estimate RTT "
+-                 << "(ACK number: " << ctrlpkt.getAckSeqNo() << ", last ACK sent: " << m_iAckSeqNo
+-                 << ", RTT (EWMA): " << m_iSRTT << ")");
+-        return false;
+-    }
+-
+-    if (rtt <= 0)
+-    {
+-        LOGC(inlog.Error,
+-            log << CONID() << "IPE: invalid RTT estimate " << rtt
+-            << ", possible time shift. Clock: " << SRT_SYNC_CLOCK_STR);
++                log << CONID() << "IPE: invalid RTT estimate " << rtt
++                << ", possible time shift. Clock: " << SRT_SYNC_CLOCK_STR);
++#endif
+         return false;
+     }
+ 
+@@ -9102,6 +9112,12 @@ bool srt::CUDT::processCtrlLossReport(const CPacket& ctrlpkt)
+     const int32_t* losslist = (int32_t*)(ctrlpkt.m_pcData);
+     const size_t   losslist_len = ctrlpkt.getLength() / sizeof(int32_t);
+ 
++    if (losslist_len == 0)
++    {
++        LOGC(inlog.Error, log << CONID() << "rcv LOSSREPORT: EPE: zero length");
++        return false;
++    }
++
+     bool secure = true;
+ 
+     // This variable is used in "normal" logs, so it may cause a warning
+@@ -9242,8 +9258,6 @@ bool srt::CUDT::processCtrlLossReport(const CPacket& ctrlpkt)
+         }
+     }
+ 
+-    updateCC(TEV_LOSSREPORT, EventVariant(losslist, losslist_len));
+-
+     if (!secure)
+     {
+         LOGC(inlog.Warn,
+@@ -9258,6 +9272,8 @@ bool srt::CUDT::processCtrlLossReport(const CPacket& ctrlpkt)
+         return false;
+     }
+ 
++    updateCC(TEV_LOSSREPORT, EventVariant(losslist, losslist_len));
++
+     // the lost packet (retransmission) should be sent out immediately
+     m_pSndQueue->m_pSndUList->update(this, CSndUList::DONT_RESCHEDULE);
+ 
+@@ -9552,18 +9568,22 @@ bool srt::CUDT::processCtrl(const CPacket &ctrlpkt)
+ 
+     // Extra check for the payload size:
+     // - must be aligned to int32_t
+-    // - cannot be 0 (msgs with no args use 4-byte zero-filled padding).
+-    size_t pktlen = ctrlpkt.getLength();
+-    if (!pktlen || pktlen % sizeof(int32_t) != 0)
++    // Empty payload is tolerated, handlers will check size on their own.
++    // Note that SRT library pads some commands with extra 4 bytes while
++    // no payload data are expected; this is required by sendmsg, but not
++    // required by the protocol.
++    const size_t pktlen = ctrlpkt.getLength();
++    if (pktlen % sizeof(int32_t) != 0)
+     {
+         LOGC(inlog.Error, log << CONID() << "EPE: incoming UMSG: " << ctrlpkt.getType() << " INVALID SIZE: " << pktlen
+-                << " (expected > 0 and aligned to " << sizeof(int32_t) << " bytes)");
++                << " (expected aligned to " << sizeof(int32_t) << " bytes)");
+         return false;
+     }
+ 
+     HLOGC(inlog.Debug,
+-          log << CONID() << "incoming UMSG:" << ctrlpkt.getType() << " ("
+-              << MessageTypeStr(ctrlpkt.getType(), ctrlpkt.getExtendedType()) << ") socket=%" << ctrlpkt.id());
++          log << CONID() << "incoming UMSG:" << ctrlpkt.getType() << " size=" << ctrlpkt.getLength()
++              << " (" << MessageTypeStr(ctrlpkt.getType(), ctrlpkt.getExtendedType()) << ") socket=@"
++              << ctrlpkt.id());
+ 
+     bool result = false;
+     switch (ctrlpkt.getType())
+@@ -9583,10 +9603,9 @@ bool srt::CUDT::processCtrl(const CPacket &ctrlpkt)
+     case UMSG_CGWARNING: // 100 - Delay Warning
+         // One way packet delay is increasing, so decrease the sending rate
+         m_tdSendInterval = (m_tdSendInterval.load() * 1125) / 1000;
+-        // XXX Note as interesting fact: this is only prepared for handling,
+-        // but nothing in the code is sending this message. Probably predicted
+-        // for a custom congctl. There's a predicted place to call it under
+-        // UMSG_ACKACK handling, but it's commented out.
++        // XXX: NOTE: this is a dead code, possible handling can be added
++        // in Congestion instance; there is some code prepared in ACKACK
++        // handling, but it's commented out. Consider moving to a virtual there.
+ 
+         break;
+ 
+diff --git a/srtcore/packet.h b/srtcore/packet.h
+index a735c4cb..eb4b003b 100644
+--- a/srtcore/packet.h
++++ b/srtcore/packet.h
+@@ -150,16 +150,6 @@ const int32_t LOSSDATA_SEQNO_RANGE_FIRST = SEQNO_CONTROL::mask;
+ // Just cosmetics for readability.
+ const int32_t LOSSDATA_SEQNO_RANGE_LAST = 0, LOSSDATA_SEQNO_SOLO = 0;
+ 
+-inline int32_t CreateControlSeqNo(UDTMessageType type)
+-{
+-    return SEQNO_CONTROL::mask | SEQNO_MSGTYPE::wrap(uint32_t(type));
+-}
+-
+-inline int32_t CreateControlExtSeqNo(int exttype)
+-{
+-    return SEQNO_CONTROL::mask | SEQNO_MSGTYPE::wrap(size_t(UMSG_EXT)) | SEQNO_EXTTYPE::wrap(exttype);
+-}
+-
+ // MSGNO breakdown: B B|O|K K|R|M M M M M M M M M M...M
+ typedef Bits<31, 30> MSGNO_PACKET_BOUNDARY;
+ typedef Bits<29>     MSGNO_PACKET_INORDER;
+@@ -266,6 +256,14 @@ public:
+ 
+     void setControl(UDTMessageType type) { m_nHeader[SRT_PH_SEQNO] = SEQNO_CONTROL::mask | SEQNO_MSGTYPE::wrap(type); }
+ 
++    void setExtendedType(int32_t exttype)
++    {
++        m_nHeader[SRT_PH_SEQNO] =
++            SEQNO_CONTROL::mask
++                | SEQNO_MSGTYPE::wrap(UMSG_EXT)
++                | SEQNO_EXTTYPE::wrap(exttype);
++    }
++
+     /// Read the extended packet type.
+     /// @return extended packet type filed (0x000 ~ 0xFFF).
+     int getExtendedType() const;
+diff --git a/test/test_control_packets.cpp b/test/test_control_packets.cpp
+index c588b8a3..2b8e0c7a 100644
+--- a/test/test_control_packets.cpp
++++ b/test/test_control_packets.cpp
+@@ -1,3 +1,5 @@
++#include <chrono>
++#include <cstring>
+ #include <thread>
+ 
+ #include "gtest/gtest.h"
+@@ -23,6 +25,11 @@ namespace srt {
+         int32_t rcvCurrSeqNo() const { return core->m_iRcvCurrSeqNo; }
+         void setRcvCurrSeqNo(int32_t v) { core->m_iRcvCurrSeqNo = v; }
+         bool isBroken() const { return core->m_bBroken; }
++        void storeAck(int32_t ackno, int32_t seq) { core->m_ACKWindow.store(ackno, seq); }
++        bool isFirstRTTReceived() const { return core->m_bIsFirstRTTReceived; }
++        bool isPeerHealthy() const { return core->m_bPeerHealth; }
++        sync::steady_clock::duration sendInterval() const { return core->m_tdSendInterval; }
++        void setSendInterval(const sync::steady_clock::duration& d) { core->m_tdSendInterval = d; }
+     };
+ }
+ 
+@@ -147,3 +154,98 @@ TEST_F(ControlPackets, LossReportRejectsTrailingRangeFirst)
+            "secure=false bail path and mark the connection broken";
+ }
+ 
++
++// Issue #3403: KEEPALIVE, CGWARNING, SHUTDOWN, ACKACK and PEERERROR have no
++// Control Information Field. SRT pads them with 4 bytes, but other
++// implementations may send them with an empty payload, which must be accepted.
++TEST_F(ControlPackets, AckAckAcceptsEmptyPayload)
++{
++    const int32_t ackno = 12345;
++    cmock.storeAck(ackno, 1000);
++    // Make sure the RTT computed from the ACK/ACKACK pair is positive.
++    std::this_thread::sleep_for(std::chrono::milliseconds(2));
++
++    CPacket pkt;
++    pkt.pack(UMSG_ACKACK, &ackno);
++    pkt.setLength(0);
++
++    EXPECT_TRUE(cmock.processCtrl(pkt));
++    EXPECT_TRUE(cmock.isFirstRTTReceived()) << "empty ACKACK must produce an RTT sample";
++}
++
++TEST_F(ControlPackets, KeepaliveAcceptsEmptyPayload)
++{
++    CPacket pkt;
++    pkt.pack(UMSG_KEEPALIVE);
++    pkt.setLength(0);
++
++    EXPECT_TRUE(cmock.processCtrl(pkt));
++    EXPECT_FALSE(cmock.isBroken());
++}
++
++TEST_F(ControlPackets, CgWarningAcceptsEmptyPayload)
++{
++    CPacket pkt;
++    pkt.pack(UMSG_CGWARNING);
++    pkt.setLength(0);
++
++    // The CGWARNING handler always returns false, so check its effect instead:
++    // the sending interval is increased by 12.5%.
++    const sync::steady_clock::duration before = sync::microseconds_from(1000);
++    cmock.setSendInterval(before);
++    cmock.processCtrl(pkt);
++    EXPECT_EQ(cmock.sendInterval(), sync::microseconds_from(1125));
++    EXPECT_FALSE(cmock.isBroken());
++}
++
++TEST_F(ControlPackets, PeerErrorAcceptsEmptyPayload)
++{
++    const int32_t err_code = 4000;
++    CPacket pkt;
++    pkt.pack(UMSG_PEERERROR, &err_code);
++    pkt.setLength(0);
++
++    EXPECT_TRUE(cmock.processCtrl(pkt));
++    EXPECT_FALSE(cmock.isPeerHealthy());
++}
++
++TEST_F(ControlPackets, ShutdownAcceptsEmptyPayload)
++{
++    CPacket pkt;
++    pkt.pack(UMSG_SHUTDOWN);
++    pkt.setLength(0);
++
++    EXPECT_TRUE(cmock.processCtrl(pkt));
++    EXPECT_TRUE(cmock.isBroken());
++}
++
++TEST_F(ControlPackets, RejectsInvalidPayloadSize)
++{
++    CPacket pkt;
++    pkt.allocate(64);
++    memset(pkt.m_pcData, 0, 64);
++
++    // Messages carrying a Control Information Field still require a payload.
++    pkt.setLength(0);
++    const UDTMessageType with_cif[] = { UMSG_HANDSHAKE, UMSG_ACK, UMSG_LOSSREPORT, UMSG_DROPREQ};
++    for (size_t i = 0; i < Size(with_cif); ++i)
++    {
++        pkt.setControl(with_cif[i]);
++        EXPECT_FALSE(cmock.processCtrl(pkt)) << "empty payload must be rejected for type " << srt::MessageTypeStr(with_cif[i]);
++    }
++
++    // A payload not aligned to 4 bytes is rejected for every type.
++    pkt.setLength(2);
++    const UDTMessageType without_cif[] = { UMSG_KEEPALIVE, UMSG_CGWARNING, UMSG_SHUTDOWN, UMSG_ACKACK, UMSG_PEERERROR };
++    for (size_t i = 0; i < sizeof(without_cif) / sizeof(without_cif[0]); ++i)
++    {
++        pkt.setControl(without_cif[i]);
++        EXPECT_FALSE(cmock.processCtrl(pkt)) << "unaligned payload must be rejected for type " << without_cif[i];
++    }
++
++    // Additionally UMSG_EXT + SRT_CMD_NONE - this is the only passthrough handled.
++    pkt.setExtendedType(SRT_CMD_NONE);
++    EXPECT_FALSE(cmock.processCtrl(pkt)) << "empty payload must be rejected for type " << srt::MessageTypeStr(UMSG_EXT, SRT_CMD_NONE);
++
++    EXPECT_FALSE(cmock.isBroken());
++}

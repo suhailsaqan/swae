@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Erik Moqvist <erik.moqvist@gmail.com>
+Date: Mon, 10 Jun 2024 23:11:36 +0200
+Subject: [PATCH 03/13] SRTLA server.
+
+(cherry picked from commit 0d21975088cdea44b83548f3e0286e238bb99e56)
+
+diff --git a/srtcore/core.cpp b/srtcore/core.cpp
+index 9379da54..40d99b57 100644
+--- a/srtcore/core.cpp
++++ b/srtcore/core.cpp
+@@ -12112,7 +12112,7 @@ int srt::CUDT::checkNAKTimer(const steady_clock::time_point& currtime)
+         if (currtime <= m_tsNextNAKTime.load())
+             return BECAUSE_NO_REASON; // wait for next NAK time
+ 
+-        sendCtrl(UMSG_LOSSREPORT);
++        // sendCtrl(UMSG_LOSSREPORT);
+         debug_decision = BECAUSE_NAKREPORT;
+     }
+ 
